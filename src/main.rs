@@ -1,7 +1,4 @@
-// #![cfg_attr(
-//     all(feature = "wgpu", windows),
-//     windows_subsystem = "windows"
-// )]
+#![cfg_attr(all(feature = "wgpu", windows), windows_subsystem = "windows")]
 
 #[cfg(feature = "term")]
 pub(crate) use rat_salsa;
@@ -12,12 +9,11 @@ use crate::rat_salsa::event::RenderedEvent;
 #[cfg(feature = "term")]
 use crate::rat_salsa::poll::PollCrossterm;
 use crate::rat_salsa::poll::{PollRendered, PollTasks, PollTimers};
-use crate::rat_salsa::timer::{TimeOut, TimerDef, TimerHandle};
+use crate::rat_salsa::timer::TimeOut;
 use crate::rat_salsa::{Control, RunConfig, SalsaAppContext, SalsaContext, run_tui};
 use anyhow::{Error, anyhow};
 use configparser::ini::Ini;
 use dirs::config_dir;
-use log::debug;
 #[cfg(feature = "wgpu")]
 use rat_salsa::backend::font::installed_mono_fonts;
 #[cfg(feature = "wgpu")]
@@ -31,11 +27,12 @@ use rat_widget::focus::{FocusBuilder, FocusFlag, HasFocus, Navigation};
 use rat_widget::list::{List, ListItem, ListState};
 use rat_widget::msgdialog::{MsgDialog, MsgDialogState};
 use rat_widget::scrolled::{Scroll, ScrollbarPolicy};
+use rat_widget::splitter::{ResizeConstraint, Split, SplitState, SplitType};
 use rat_widget::text::HasScreenCursor;
 use rat_widget::text::clipboard::cli::setup_cli_clipboard;
 use rat_widget::textarea::{TextArea, TextAreaState, TextWrap};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::symbols;
 use ratatui::text::Line;
@@ -43,7 +40,6 @@ use ratatui::widgets::{Block, Borders, StatefulWidget, Widget};
 use std::env::args;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
 
 fn main() -> Result<(), Error> {
     setup_logging()?;
@@ -83,6 +79,8 @@ fn main() -> Result<(), Error> {
         .poll(PollRendered);
 
     run_tui(init, render, event, error, &mut global, &mut state, run_cfg)?;
+
+    global.cfg.store(&state)?;
 
     Ok(())
 }
@@ -125,6 +123,8 @@ pub struct Config {
     theme: String,
     font: String,
     font_size: u32,
+    split: Vec<u16>,
+    split_hidden: Vec<u16>,
 }
 
 impl Default for Config {
@@ -133,8 +133,10 @@ impl Default for Config {
             delay: 1000,
             base: PathBuf::from("."),
             theme: "EverForest Light".to_string(),
-            font: "".to_string(),
+            font: Default::default(),
             font_size: 20,
+            split: Default::default(),
+            split_hidden: Default::default(),
         }
     }
 }
@@ -155,6 +157,22 @@ impl Config {
                     }
                 }
 
+                let s = ini.get("default", "split").unwrap_or("".into());
+                let split = if s.is_empty() {
+                    Default::default()
+                } else {
+                    s.split([','])
+                        .map(|v| v.trim().parse::<u16>().unwrap_or(1))
+                        .collect::<Vec<_>>()
+                };
+                let s = ini.get("default", "split_hidden").unwrap_or("".into());
+                let split_hidden = if s.is_empty() {
+                    Default::default()
+                } else {
+                    s.split([','])
+                        .map(|v| v.trim().parse::<u16>().unwrap_or(1))
+                        .collect::<Vec<_>>()
+                };
                 let delay = ini.get("", "delay").unwrap_or("1000".to_string()).parse()?;
                 let base = ini.get("", "base").unwrap_or(".".to_string()).into();
                 let theme = ini
@@ -172,6 +190,8 @@ impl Config {
                     theme,
                     font,
                     font_size,
+                    split,
+                    split_hidden,
                 })
             } else {
                 Ok(Config::default())
@@ -181,7 +201,7 @@ impl Config {
         }
     }
 
-    pub fn store(&self) -> Result<(), Error> {
+    pub fn store(&self, state: &Scenery) -> Result<(), Error> {
         if let Some(config) = config_dir() {
             let cfg_path = config.join("read");
             let cfg_file = cfg_path.join("read.ini");
@@ -200,6 +220,30 @@ impl Config {
             ini.set("", "theme", Some(self.theme.clone()));
             ini.set("", "font", Some(self.font.clone()));
             ini.set("", "font-size", Some(self.font_size.to_string()));
+            let s = state
+                .split
+                .area_lengths()
+                .iter()
+                .fold(String::new(), |mut s, v| {
+                    if !s.is_empty() {
+                        s.push(',');
+                    }
+                    s.push_str(&v.to_string());
+                    s
+                });
+            ini.set("default", "split", Some(s));
+            let s = state
+                .split
+                .hidden_lengths()
+                .iter()
+                .fold(String::new(), |mut s, v| {
+                    if !s.is_empty() {
+                        s.push(',');
+                    }
+                    s.push_str(&v.to_string());
+                    s
+                });
+            ini.set("default", "split_hidden", Some(s));
 
             ini.write(cfg_file)?;
         }
@@ -249,10 +293,8 @@ impl From<crossterm::event::Event> for RdEvent {
 pub struct Scenery {
     pub edit: Option<usize>,
     pub txt_files: Vec<(String, PathBuf)>,
-    pub show_files: bool,
 
-    pub timer: TimerHandle,
-
+    pub split: SplitState,
     pub files: ListState,
     pub text: TextAreaState,
 
@@ -264,8 +306,7 @@ impl Default for Scenery {
         Self {
             edit: Default::default(),
             txt_files: Default::default(),
-            show_files: true,
-            timer: Default::default(),
+            split: Default::default(),
             files: Default::default(),
             text: Default::default(),
             error_dlg: Default::default(),
@@ -275,6 +316,7 @@ impl Default for Scenery {
 
 impl HasFocus for Scenery {
     fn build(&self, builder: &mut FocusBuilder) {
+        builder.widget(&self.split);
         builder.widget_navigate(&self.text, Navigation::Regular);
         builder.widget(&self.files);
     }
@@ -294,19 +336,24 @@ pub fn render(
     state: &mut Scenery,
     ctx: &mut Global,
 ) -> Result<(), Error> {
-    let file_width = if state.show_files { 20 } else { 0 };
-    let lr = Layout::horizontal([
-        Constraint::Length(file_width), //
-        Constraint::Fill(1),
-    ])
-    .split(area);
+    let split = Split::horizontal()
+        .constraints([Constraint::Length(20), Constraint::Fill(1)])
+        .resize_constraint(0, ResizeConstraint::Fixed)
+        .split_type(SplitType::Scroll)
+        .mark_offset(1)
+        .styles(ctx.theme.style(WidgetStyle::SPLIT))
+        .into_widget(area, &mut state.split);
 
     List::new(state.txt_files.iter().map(|v| ListItem::new(v.0.as_str())))
         .scroll(Scroll::new().styles(ctx.theme.style(WidgetStyle::SCROLL)))
         .styles(ctx.theme.style(WidgetStyle::LIST))
-        .render(lr[0], buf, &mut state.files);
+        .render(state.split.widget_areas[0], buf, &mut state.files);
 
-    let lt = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(lr[1]);
+    let lt = Layout::vertical([
+        Constraint::Length(1), //
+        Constraint::Fill(1),
+    ])
+    .split(state.split.widget_areas[1]);
 
     let name = if let Some(idx) = state.files.selected_checked() {
         &state.txt_files[idx].0
@@ -329,10 +376,16 @@ pub fn render(
                 .borders(Borders::LEFT)
                 .border_set(symbols::border::EMPTY),
         )
-        .vscroll(Scroll::new().policy(ScrollbarPolicy::Collapse))
+        .vscroll(
+            Scroll::new()
+                .policy(ScrollbarPolicy::Collapse)
+                .start_margin(3),
+        )
         .text_wrap(TextWrap::Word(8))
         .styles(ctx.theme.style(WidgetStyle::TEXTVIEW))
         .render(lt[1], buf, &mut state.text);
+
+    split.render(area, buf, &mut state.split);
 
     if state.error_dlg.active() {
         MsgDialog::new()
@@ -348,6 +401,10 @@ pub fn render(
 pub fn init(state: &mut Scenery, ctx: &mut Global) -> Result<(), Error> {
     ctx.set_focus(FocusBuilder::build_for(state));
     ctx.focus().focus(&state.files);
+
+    state
+        .split
+        .restore_lengths(&ctx.cfg.split, &ctx.cfg.split_hidden, Direction::Horizontal);
 
     load_files(state, ctx)?;
     if state.txt_files.len() > 0 {
@@ -379,7 +436,6 @@ pub fn event(
                 ctx.cfg.font_size = ctx.font_size();
             }
             ctx.cfg.theme = ctx.theme.name.clone();
-            ctx.cfg.store()?;
             Control::Continue
         }),
         _ => {}
@@ -407,12 +463,9 @@ pub fn event(
         ctx.handle_focus(event);
 
         match event {
-            ct_event!(keycode press F(1)) => event_flow!(start_stop(state, ctx)?),
             ct_event!(keycode press F(2)) => event_flow!(flip_edit(state, ctx)?),
             ct_event!(keycode press Insert) => event_flow!(insert_new(state, ctx)?),
             ct_event!(keycode press F(3)) => event_flow!(flip_files(state, ctx)?),
-            ct_event!(keycode press F(5)) => event_flow!(faster(state, ctx)?),
-            ct_event!(keycode press F(6)) => event_flow!(slower(state, ctx)?),
             #[cfg(feature = "wgpu")]
             ct_event!(keycode press F(7)) => event_flow!(next_font(ctx)?),
             #[cfg(feature = "wgpu")]
@@ -421,6 +474,8 @@ pub fn event(
             ct_event!(keycode press SHIFT-F(8)) => event_flow!(prev_theme(ctx)?),
             _ => {}
         }
+
+        event_flow!(state.split.handle(event, Regular));
 
         if state.edit.is_some() {
             match state.files.handle(event, Regular) {
@@ -446,12 +501,6 @@ pub fn event(
                 r => r.into(),
             });
             event_flow!(state.text.handle(event, ReadOnly));
-        }
-    }
-
-    if let RdEvent::Timer(timeout) = event {
-        if state.timer == timeout.handle {
-            event_flow!(auto_scroll(state, ctx)?)
         }
     }
 
@@ -602,67 +651,19 @@ fn read_file(state: &mut Scenery) -> Result<(), Error> {
     Ok(())
 }
 
-fn auto_scroll(state: &mut Scenery, _ctx: &mut Global) -> Result<Control<RdEvent>, Error> {
-    let (_, mut row) = state
-        .text
-        .screen_cursor()
-        .unwrap_or((state.text.area.x, state.text.area.y));
-    if row + 1 < state.text.area.bottom() {
-        row = state.text.area.bottom().saturating_sub(1);
-    }
-    state.text.set_screen_cursor((0, row as i16 + 1), false);
-    Ok(Control::Changed)
-}
-
 fn flip_files(state: &mut Scenery, ctx: &mut Global) -> Result<Control<RdEvent>, Error> {
-    state.show_files = !state.show_files;
-    debug!("show {}", state.show_files);
-    if state.show_files {
+    if state.split.is_hidden(0) {
+        state.split.show_split(0);
+    } else {
+        state.split.hide_split(0);
+    }
+
+    if !state.split.is_hidden(0) {
         ctx.focus().focus(&state.files);
     } else {
         ctx.focus().focus(&state.text);
     }
-    Ok(Control::Changed)
-}
 
-fn slower(state: &mut Scenery, ctx: &mut Global) -> Result<Control<RdEvent>, Error> {
-    if ctx.cfg.delay > 100 {
-        ctx.cfg.delay -= 100;
-    }
-    state.timer = ctx.replace_timer(
-        Some(state.timer),
-        TimerDef::new()
-            .timer(Duration::from_millis(ctx.cfg.delay))
-            .repeat_forever(),
-    );
-    ctx.queue_event(RdEvent::CfgChanged);
-    Ok(Control::Changed)
-}
-
-fn faster(state: &mut Scenery, ctx: &mut Global) -> Result<Control<RdEvent>, Error> {
-    ctx.cfg.delay += 100;
-    state.timer = ctx.replace_timer(
-        Some(state.timer),
-        TimerDef::new()
-            .timer(Duration::from_millis(ctx.cfg.delay))
-            .repeat_forever(),
-    );
-    ctx.queue_event(RdEvent::CfgChanged);
-    Ok(Control::Changed)
-}
-
-fn start_stop(state: &mut Scenery, ctx: &mut Global) -> Result<Control<RdEvent>, Error> {
-    if state.timer == TimerHandle::default() {
-        state.timer = ctx.replace_timer(
-            Some(state.timer),
-            TimerDef::new()
-                .timer(Duration::from_millis(ctx.cfg.delay))
-                .repeat_forever(),
-        );
-    } else {
-        ctx.remove_timer(state.timer);
-        state.timer = TimerHandle::default();
-    }
     Ok(Control::Changed)
 }
 
