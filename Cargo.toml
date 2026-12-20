@@ -19,10 +19,10 @@ fern = "0.7"
 log = "0.4"
 dirs = "7.0"
 configparser = { version = "3.1", features = ["indexmap"] }
-rat-salsa = { version = "4.0", features = ["dialog_widgets"], optional = true }
-rat-salsa-wgpu = { version = "1.0", features = ["dialog_widgets"], optional = true }
-rat-widget = { version = "3.2", features = ["user_directories", "cli-clipboard"] }
-rat-theme4 = { version = "4.5" }
+rat-salsa = { version = "4.1", features = ["dialog_widgets"], optional = true }
+rat-salsa-wgpu = { version = "1.1", features = ["dialog_widgets"], optional = true }
+rat-widget = { version = "4.0", features = ["user_directories", "cli-clipboard"] }
+rat-theme4 = { version = "5" }
 
 [[bin]]
 name = "read-wgpu"
