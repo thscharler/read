@@ -369,6 +369,11 @@ pub fn render(
             .style(ctx.theme.style_style(Style::TITLE))
             .render(lt[0], buf);
     }
+    if state.edit.is_some() {
+        ctx.set_window_title(format!("[editing] {}", name));
+    } else {
+        ctx.set_window_title(format!(" {}", name));
+    }
 
     TextArea::new()
         .block(
@@ -400,11 +405,16 @@ pub fn render(
 
 pub fn init(state: &mut Scenery, ctx: &mut Global) -> Result<(), Error> {
     ctx.set_focus(FocusBuilder::build_for(state));
-    ctx.focus().focus(&state.files);
 
     state
         .split
         .restore_lengths(&ctx.cfg.split, &ctx.cfg.split_hidden, Direction::Horizontal);
+
+    if state.split.is_hidden(0) {
+        ctx.focus().focus(&state.text);
+    } else {
+        ctx.focus().focus(&state.files);
+    }
 
     load_files(state, ctx)?;
     if state.txt_files.len() > 0 {
@@ -472,6 +482,37 @@ pub fn event(
             ct_event!(keycode press SHIFT-F(7)) => event_flow!(prev_font(ctx)?),
             ct_event!(keycode press F(8)) => event_flow!(next_theme(ctx)?),
             ct_event!(keycode press SHIFT-F(8)) => event_flow!(prev_theme(ctx)?),
+
+            ct_event!(key press '+') => event_flow!({
+                if state.edit.is_some() {
+                    match save_current(state, ctx) {
+                        Ok(_) => {}
+                        Err(e) => {
+                            state.files.select(state.edit);
+                            return Err(e);
+                        }
+                    };
+                }
+
+                state.files.move_down(1);
+                read_file(state)?;
+                Control::Changed
+            }),
+            ct_event!(key press '-') => event_flow!({
+                if state.edit.is_some() {
+                    match save_current(state, ctx) {
+                        Ok(_) => {}
+                        Err(e) => {
+                            state.files.select(state.edit);
+                            return Err(e);
+                        }
+                    };
+                }
+
+                state.files.move_up(1);
+                read_file(state)?;
+                Control::Changed
+            }),
             _ => {}
         }
 
